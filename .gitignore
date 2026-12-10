@@ -1,0 +1,22 @@
+# Build outputs
+build/bin/
+
+# Frontend dependencies & build artifacts (keep .gitkeep for go:embed)
+frontend/node_modules/
+frontend/dist/*
+!frontend/dist/.gitkeep
+
+# Local SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# User runtime data, browser profiles, and image cache
+/profiles/
+/imgcache/
+/.buytrace-data/
+
+# OS & environment files
+.DS_Store
+*.log
+*.env
