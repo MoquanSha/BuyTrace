@@ -188,6 +188,7 @@ type SearchFilter struct {
 	SortBy         string `json:"sortBy"`
 	Limit          int    `json:"limit"`
 	Offset         int    `json:"offset"`
+	SkipStats      bool   `json:"skipStats,omitempty"`
 }
 
 // SearchResult holds paginated order search results, query latency, and live filtered stats.

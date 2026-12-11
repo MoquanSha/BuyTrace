@@ -252,6 +252,7 @@ export namespace model {
 	    sortBy: string;
 	    limit: number;
 	    offset: number;
+	    skipStats?: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new SearchFilter(source);
@@ -268,6 +269,7 @@ export namespace model {
 	        this.sortBy = source["sortBy"];
 	        this.limit = source["limit"];
 	        this.offset = source["offset"];
+	        this.skipStats = source["skipStats"];
 	    }
 	}
 	export class SearchResult {

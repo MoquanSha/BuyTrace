@@ -109,6 +109,9 @@ export const api = {
         limit: String(filter?.limit ?? 50),
         offset: String(filter?.offset ?? 0)
       });
+      if (filter?.skipStats) {
+        qs.set('skipStats', 'true');
+      }
       return fetchMobileApi(`/api/orders?${qs.toString()}`);
     }
     return callApp(

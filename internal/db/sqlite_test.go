@@ -1743,3 +1743,384 @@ func TestRecent7DayCompletedSurfacesInArrivedInbox(t *testing.T) {
 		t.Fatalf("expected 2 arrived parcels after undo, got %d err=%v", arrUndo.Total, err)
 	}
 }
+
+func explainQueryPlanDetails(t *testing.T, store *Store, query string, args ...any) []string {
+	t.Helper()
+	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN failed: %v\nSQL: %s", err, query)
+	}
+	defer rows.Close()
+
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan EXPLAIN QUERY PLAN: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate EXPLAIN QUERY PLAN: %v", err)
+	}
+	return details
+}
+
+func assertNoBadIndexOrFullOrdersScan(t *testing.T, label string, details []string) {
+	t.Helper()
+	joined := strings.Join(details, " | ")
+	if strings.Contains(joined, "idx_orders_deleted") {
+		t.Fatalf("%s unexpectedly used idx_orders_deleted: %s", label, joined)
+	}
+	for _, d := range details {
+		trimmed := strings.TrimSpace(d)
+		if trimmed == "SCAN orders" || trimmed == "SCAN o" ||
+			strings.HasPrefix(trimmed, "SCAN orders ") && !strings.Contains(trimmed, "USING ") ||
+			strings.HasPrefix(trimmed, "SCAN o ") && !strings.Contains(trimmed, "USING ") {
+			t.Fatalf("%s performed full table scan (%q) in plan: %s", label, trimmed, joined)
+		}
+	}
+}
+
+func TestQueryPlansActiveIndexesAndRelatedItems(t *testing.T) {
+	store := openTestStore(t)
+
+	// Verify idx_orders_deleted does not exist in sqlite_master.
+	var badIdxCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_orders_deleted'`).Scan(&badIdxCount); err != nil {
+		t.Fatalf("check sqlite_master for idx_orders_deleted: %v", err)
+	}
+	if badIdxCount != 0 {
+		t.Fatalf("expected idx_orders_deleted to be absent, got count=%d", badIdxCount)
+	}
+
+	// Seed a representative dataset across platforms/statuses + gifts & exchanges.
+	batch := make([]model.OrderItem, 0, 120)
+	statuses := []string{"待收货", "待发货", "交易成功", "退款成功"}
+	platforms := []string{model.PlatformTaobao, model.PlatformJD, model.PlatformPDD}
+	for i := 0; i < 100; i++ {
+		batch = append(batch, model.OrderItem{
+			Platform:    platforms[i%len(platforms)],
+			OrderID:     fmt.Sprintf("ORD-PLAN-%04d", i),
+			ItemIndex:   0,
+			Title:       fmt.Sprintf("性能索引测试商品 %04d 无线蓝牙耳机", i),
+			SKU:         "标准版",
+			ShopName:    "测试旗舰店",
+			Price:       199.0,
+			TotalAmount: 199.0,
+			Quantity:    1,
+			Status:      statuses[i%len(statuses)],
+			OrderTime:   fmt.Sprintf("2026-06-%02d 12:00:00", (i%28)+1),
+			AddressFP:   fmt.Sprintf("fp_%02d", i%4),
+		})
+	}
+	// Add in-order free gift + linked exchange order on ORD-PLAN-0001.
+	batch = append(batch,
+		model.OrderItem{
+			Platform:    model.PlatformJD,
+			OrderID:     "ORD-PLAN-0001",
+			ItemIndex:   1,
+			Title:       "【赠品】硅胶保护套",
+			Price:       0,
+			TotalAmount: 199.0,
+			Quantity:    1,
+			Status:      "待发货",
+			OrderTime:   "2026-06-02 12:00:00",
+		},
+		model.OrderItem{
+			Platform:      model.PlatformJD,
+			OrderID:       "ORD-EXCH-9001",
+			ItemIndex:     0,
+			Title:         "性能索引测试商品 0001 换货补发",
+			Price:         0,
+			TotalAmount:   0,
+			Quantity:      1,
+			Status:        "待收货",
+			ZeroOrderKind: "exchange",
+			OriginOrderID: "ORD-PLAN-0001",
+			OrderTime:     "2026-06-05 09:30:00",
+		},
+	)
+	if _, _, err := store.UpsertOrders(batch); err != nil {
+		t.Fatalf("UpsertOrders: %v", err)
+	}
+	_, _ = store.db.Exec("PRAGMA optimize;")
+
+	searchCases := []struct {
+		name   string
+		filter model.SearchFilter
+	}{
+		{name: "inbox", filter: model.SearchFilter{StatusCategory: model.StatusCategoryInbox}},
+		{name: "active", filter: model.SearchFilter{StatusCategory: model.StatusCategoryActive}},
+		{name: "platform=jd", filter: model.SearchFilter{Platform: model.PlatformJD}},
+	}
+	for _, tc := range searchCases {
+		fromClause, whereSQL, args := buildFilterWhereWithOpts(tc.filter, filterWhereOpts{excludeAux: true})
+		selectSQL := `SELECT o.id, o.platform, o.order_id, o.item_index, o.title, o.sku,
+		                     o.shop_name, o.price, o.total_amount, o.quantity, o.status,
+		                     o.status_category, o.order_time, o.image_url, o.item_url, o.order_url,
+		                     o.address_fp, o.address_region, o.address_recipient,
+		                     COALESCE(aa.alias, '') AS address_alias,
+		                     (SELECT COUNT(*) FROM orders o2 WHERE o2.platform = o.platform AND o2.order_id = o.order_id AND o2.deleted_at = '') AS order_item_count,
+		                     ` + orderHasPricedItemsSQL + ` AS order_has_priced_items,
+		                     o.zero_order_kind, o.origin_order_id, o.user_received_at, o.user_refunded_at, o.delivery_hint,
+		                     o.pickup_code, o.pickup_station, o.eta_date,
+		                     o.is_demo, o.synced_at ` + fromClause + ` LEFT JOIN address_aliases aa ON aa.fp = o.address_fp ` + whereSQL + ` ORDER BY o.order_time DESC, o.id DESC LIMIT ? OFFSET ?`
+		queryArgs := append(append([]any{}, args...), 50, 0)
+		details := explainQueryPlanDetails(t, store, selectSQL, queryArgs...)
+		assertNoBadIndexOrFullOrdersScan(t, "SearchOrders("+tc.name+")", details)
+	}
+
+	// Verify both populateRelatedItemsLocked queries use indexes (zero full table scan).
+	sameOrderConds := []string{"(platform = ? AND order_id = ?)", "(platform = ? AND order_id = ?)"}
+	sameArgs := []any{model.PlatformJD, "ORD-PLAN-0001", model.PlatformTaobao, "ORD-PLAN-0000"}
+	giftQuery := `
+		SELECT platform, order_id, title, order_time, item_index, id
+		FROM orders
+		WHERE deleted_at = ''
+		  AND price <= 0
+		  AND (` + strings.Join(sameOrderConds, " OR ") + `)
+		  AND EXISTS(SELECT 1 FROM orders o2 WHERE o2.platform = orders.platform AND o2.order_id = orders.order_id AND o2.deleted_at = '' AND o2.price > 0)
+		ORDER BY order_time ASC, item_index ASC, id ASC
+	`
+	assertNoBadIndexOrFullOrdersScan(t, "populateRelatedItems(Query1-gifts)", explainQueryPlanDetails(t, store, giftQuery, sameArgs...))
+
+	originQuery := `
+		SELECT platform, order_id, origin_order_id, zero_order_kind, title, order_time, item_index, id
+		FROM orders
+		WHERE deleted_at = ''
+		  AND origin_order_id != ''
+		  AND zero_order_kind IN ('companion', 'exchange')
+		  AND (` + strings.Join([]string{"(platform = ? AND origin_order_id = ?)", "(platform = ? AND origin_order_id = ?)"}, " OR ") + `)
+		ORDER BY order_time ASC, item_index ASC, id ASC
+	`
+	assertNoBadIndexOrFullOrdersScan(t, "populateRelatedItems(Query2-origin)", explainQueryPlanDetails(t, store, originQuery, sameArgs...))
+
+	// Verify functional correctness of populateRelatedItemsLocked on ORD-PLAN-0001.
+	res, err := store.SearchOrders(model.SearchFilter{Platform: model.PlatformJD, Limit: 50})
+	if err != nil {
+		t.Fatalf("SearchOrders(jd): %v", err)
+	}
+	var found *model.OrderItem
+	for i := range res.Items {
+		if res.Items[i].OrderID == "ORD-PLAN-0001" {
+			found = &res.Items[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("ORD-PLAN-0001 not found in JD results")
+	}
+	if len(found.GiftTitles) != 1 || found.GiftTitles[0] != "【赠品】硅胶保护套" {
+		t.Fatalf("expected GiftTitles=[【赠品】硅胶保护套], got %+v", found.GiftTitles)
+	}
+	if len(found.ExchangeNotes) != 1 || !strings.Contains(found.ExchangeNotes[0], "ORD-EXCH-9001") {
+		t.Fatalf("expected ExchangeNotes mentioning ORD-EXCH-9001, got %+v", found.ExchangeNotes)
+	}
+}
+
+func TestSearchOrdersSkipStatsFilteredCacheAndScopedFTSTrigger(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_upgrade.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Simulate legacy un-scoped orders_au trigger and idx_orders_deleted, then re-open to verify migration.
+	if _, err := store.db.Exec(`
+		DROP TRIGGER IF EXISTS orders_au;
+		CREATE TRIGGER orders_au AFTER UPDATE ON orders BEGIN
+			INSERT INTO orders_fts(orders_fts, rowid, title, sku, shop_name, order_id)
+			VALUES ('delete', old.id, old.title, old.sku, old.shop_name, old.order_id);
+			INSERT INTO orders_fts(rowid, title, sku, shop_name, order_id)
+			VALUES (new.id, new.title, new.sku, new.shop_name, new.order_id);
+		END;
+		CREATE INDEX idx_orders_deleted ON orders(deleted_at);
+	`); err != nil {
+		t.Fatalf("setup legacy schema objects: %v", err)
+	}
+	_ = store.Close()
+
+	store, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open migrated db: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var trigSQL string
+	if err := store.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'orders_au'`).Scan(&trigSQL); err != nil {
+		t.Fatalf("read migrated orders_au sql: %v", err)
+	}
+	if !strings.Contains(strings.ToUpper(trigSQL), "AFTER UPDATE OF TITLE") {
+		t.Fatalf("expected scoped orders_au trigger, got: %s", trigSQL)
+	}
+	var badIdx int
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_orders_deleted'`).Scan(&badIdx)
+	if badIdx != 0 {
+		t.Fatalf("expected legacy idx_orders_deleted to be dropped on open")
+	}
+
+	items := []model.OrderItem{
+		{
+			Platform:         model.PlatformTaobao,
+			OrderID:          "TB-FTS-01",
+			ItemIndex:        0,
+			Title:            "索尼超轻碳纤维降噪耳机 XM6",
+			SKU:              "曜石黑",
+			ShopName:         "音频专营店",
+			Price:            2299,
+			TotalAmount:      2299,
+			Quantity:         1,
+			Status:           "待收货",
+			OrderTime:        "2026-06-18 10:00:00",
+			AddressFP:        "fp_home_001",
+			AddressRegion:    "上海市 · 浦东新区",
+			AddressRecipient: "春*",
+		},
+		{
+			Platform:         model.PlatformJD,
+			OrderID:          "JD-FTS-02",
+			ItemIndex:        0,
+			Title:            "安克氮化镓桌面快充插座 140W",
+			SKU:              "太空银",
+			ShopName:         "安克自营旗舰店",
+			Price:            399,
+			TotalAmount:      399,
+			Quantity:         1,
+			Status:           "待收货",
+			OrderTime:        "2026-06-19 11:00:00",
+			AddressFP:        "fp_home_001",
+			AddressRegion:    "上海市 · 浦东新区",
+			AddressRecipient: "春*",
+		},
+	}
+	if _, _, err := store.UpsertOrders(items); err != nil {
+		t.Fatalf("UpsertOrders: %v", err)
+	}
+
+	// 1. SearchOrders with SkipStats: false returns non-nil Stats; SkipStats: true returns nil Stats and accurate Items/Total.
+	fullRes, err := store.SearchOrders(model.SearchFilter{StatusCategory: model.StatusCategoryInbox, Limit: 1, Offset: 0})
+	if err != nil {
+		t.Fatalf("SearchOrders(SkipStats=false): %v", err)
+	}
+	if fullRes.Stats == nil || fullRes.Total != 2 || len(fullRes.Items) != 1 {
+		t.Fatalf("unexpected fullRes: total=%d len=%d stats=%v", fullRes.Total, len(fullRes.Items), fullRes.Stats)
+	}
+
+	page2Res, err := store.SearchOrders(model.SearchFilter{StatusCategory: model.StatusCategoryInbox, Limit: 1, Offset: 1, SkipStats: true})
+	if err != nil {
+		t.Fatalf("SearchOrders(SkipStats=true): %v", err)
+	}
+	if page2Res.Stats != nil {
+		t.Fatalf("expected Stats == nil when SkipStats=true, got %+v", page2Res.Stats)
+	}
+	if page2Res.Total != 2 || len(page2Res.Items) != 1 || page2Res.Items[0].OrderID != "TB-FTS-01" {
+		t.Fatalf("unexpected page2Res: total=%d items=%+v", page2Res.Total, page2Res.Items)
+	}
+
+	// 2. Address alias update must invalidate addrLabelsCache and filteredStatsCache immediately.
+	if err := store.SetAddressAlias("fp_home_001", "浦东家里"); err != nil {
+		t.Fatalf("SetAddressAlias: %v", err)
+	}
+	aliasedRes, err := store.SearchOrders(model.SearchFilter{StatusCategory: model.StatusCategoryInbox})
+	if err != nil {
+		t.Fatalf("SearchOrders after alias: %v", err)
+	}
+	if len(aliasedRes.Items) == 0 || aliasedRes.Items[0].AddressLabel != "浦东家里" {
+		t.Fatalf("expected updated AddressLabel='浦东家里', got %+v", aliasedRes.Items)
+	}
+	if aliasedRes.Stats == nil || len(aliasedRes.Stats.Addresses) != 1 || aliasedRes.Stats.Addresses[0].Label != "浦东家里" {
+		t.Fatalf("expected cached filtered stats invalidated with new alias, got %+v", aliasedRes.Stats)
+	}
+
+	// 3. Updating non-text columns (UpdateOrderLogistics & MarkOrderReceived) must keep FTS search accurate.
+	if _, err := store.UpdateOrderLogistics(model.PlatformTaobao, "TB-FTS-01", "8-2-1024", "菜鸟驿站", "2026-06-20", "已到达驿站"); err != nil {
+		t.Fatalf("UpdateOrderLogistics: %v", err)
+	}
+	var tbID int64
+	for _, it := range aliasedRes.Items {
+		if it.OrderID == "TB-FTS-01" {
+			tbID = it.ID
+		}
+	}
+	if err := store.MarkOrderReceived(tbID, true); err != nil {
+		t.Fatalf("MarkOrderReceived: %v", err)
+	}
+
+	ftsAfterNonText, err := store.SearchOrders(model.SearchFilter{Query: "碳纤维降噪耳机"})
+	if err != nil {
+		t.Fatalf("FTS search after non-text updates: %v", err)
+	}
+	if ftsAfterNonText.Total != 1 || ftsAfterNonText.Items[0].OrderID != "TB-FTS-01" || !ftsAfterNonText.Items[0].UserReceived {
+		t.Fatalf("expected FTS match preserved after MarkOrderReceived/UpdateOrderLogistics, got %+v", ftsAfterNonText)
+	}
+
+	// 4. Updating title via UpsertOrders must update FTS5 index (old title gone, new title searchable).
+	items[0].Title = "森海塞尔大馒头四代无线耳机 Momentum4"
+	if _, upd, err := store.UpsertOrders(items[:1]); err != nil || upd != 1 {
+		t.Fatalf("UpsertOrders title update: upd=%d err=%v", upd, err)
+	}
+	oldFTS, err := store.SearchOrders(model.SearchFilter{Query: "碳纤维降噪耳机"})
+	if err != nil || oldFTS.Total != 0 {
+		t.Fatalf("expected 0 results for old title, got total=%d err=%v", oldFTS.Total, err)
+	}
+	newFTS, err := store.SearchOrders(model.SearchFilter{Query: "大馒头四代"})
+	if err != nil || newFTS.Total != 1 || newFTS.Items[0].OrderID != "TB-FTS-01" {
+		t.Fatalf("expected 1 result for updated title '大馒头四代', got total=%d err=%v", newFTS.Total, err)
+	}
+}
+
+func BenchmarkSearchOrdersInboxAndSkipStats(b *testing.B) {
+	dbPath := filepath.Join(b.TempDir(), "bench.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	batch := make([]model.OrderItem, 0, 1500)
+	statuses := []string{"待收货", "待发货", "交易成功", "已完成", "退款成功"}
+	platforms := []string{model.PlatformTaobao, model.PlatformJD, model.PlatformPDD}
+	for i := 0; i < 1500; i++ {
+		batch = append(batch, model.OrderItem{
+			Platform:         platforms[i%3],
+			OrderID:          fmt.Sprintf("BENCH-ORD-%05d", i),
+			ItemIndex:        0,
+			Title:            fmt.Sprintf("基准测试商品 %05d 机械键盘无线鼠标", i),
+			SKU:              "默认规格",
+			ShopName:         "数码旗舰店",
+			Price:            129.0,
+			TotalAmount:      129.0,
+			Quantity:         1,
+			Status:           statuses[i%len(statuses)],
+			OrderTime:        fmt.Sprintf("2026-%02d-%02d 12:00:00", (i%12)+1, (i%28)+1),
+			AddressFP:        fmt.Sprintf("bench_fp_%02d", i%6),
+			AddressRegion:    "上海市 · 浦东新区",
+			AddressRecipient: "张*",
+		})
+	}
+	if _, _, err := store.UpsertOrders(batch); err != nil {
+		b.Fatalf("UpsertOrders: %v", err)
+	}
+
+	b.Run("InboxCachedStats", func(b *testing.B) {
+		filter := model.SearchFilter{StatusCategory: model.StatusCategoryInbox, Limit: 50, Offset: 0}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.SearchOrders(filter); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("InboxPage2SkipStats", func(b *testing.B) {
+		filter := model.SearchFilter{StatusCategory: model.StatusCategoryInbox, Limit: 50, Offset: 50, SkipStats: true}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.SearchOrders(filter); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -404,4 +406,118 @@ func TestFallbackToRawURLOnRewritten404(t *testing.T) {
 	if rec2.Code != http.StatusOK || len(requested) != 2 {
 		t.Fatalf("expected cached 200 with 2 total upstream hits, got code=%d hits=%d", rec2.Code, len(requested))
 	}
+}
+
+func TestWriteCacheSkipsDirScanUnderLimitAndSkipsRedundantCTFile(t *testing.T) {
+	dir := t.TempDir()
+	h := NewHandler(dir)
+	h.maxBytes = 10 << 20 // 10 MB
+
+	if got := h.CacheSize(); got != 0 {
+		t.Fatalf("initial CacheSize() = %d, want 0", got)
+	}
+
+	// Place an untracked file directly in dir AFTER sizeOnce ran.
+	// If writeCache does NOT re-scan dir when under maxBytes, CacheSize() reflects
+	// only incremental atomic accounting (len(samplePNG)) rather than a full ReadDir scan.
+	probePath := filepath.Join(dir, "untracked_probe.img")
+	if err := os.WriteFile(probePath, bytes.Repeat([]byte("Z"), 123), 0o644); err != nil {
+		t.Fatalf("write probe file: %v", err)
+	}
+
+	imgURL := "https://img.alicdn.com/fast-no-scan.png"
+	h.writeCache(imgURL, samplePNG, "image/png")
+
+	if got, want := h.CacheSize(), int64(len(samplePNG)); got != want {
+		t.Fatalf("CacheSize() = %d, want %d (expected no directory re-scan while under maxBytes)", got, want)
+	}
+
+	// Verify .ct sidecar was omitted for detectable PNG content, while readCache still returns image/png
+	// and does not touch disk mtime via os.Chtimes.
+	bodyPath, ctPath := h.cachePaths(imgURL)
+	if _, err := os.Stat(ctPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no .ct sidecar for detectable image/png, got err=%v", err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(bodyPath, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes setup: %v", err)
+	}
+
+	data, ct, ok := h.readCache(imgURL)
+	if !ok || ct != "image/png" || !bytes.Equal(data, samplePNG) {
+		t.Fatalf("readCache got ok=%v ct=%q len=%d", ok, ct, len(data))
+	}
+	info, err := os.Stat(bodyPath)
+	if err != nil {
+		t.Fatalf("Stat bodyPath: %v", err)
+	}
+	if !info.ModTime().Equal(oldTime) {
+		t.Fatalf("expected readCache not to mutate disk mtime: got %v, want %v", info.ModTime(), oldTime)
+	}
+}
+
+func TestSingleflightCoalescesConcurrentSameURL(t *testing.T) {
+	h := NewHandler(t.TempDir())
+
+	var upstreamHits atomic.Int32
+	h.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		upstreamHits.Add(1)
+		time.Sleep(35 * time.Millisecond)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"image/png"}},
+			Body:       io.NopCloser(bytes.NewReader(samplePNG)),
+			Request:    req,
+		}, nil
+	})
+
+	const callers = 12
+	reqPath := "/api/img?url=" + url.QueryEscape("https://img.alicdn.com/coalesce-me.png")
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, reqPath, nil))
+			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), samplePNG) {
+				t.Errorf("unexpected coalesced response code=%d len=%d", rec.Code, rec.Body.Len())
+			}
+		}()
+	}
+	wg.Wait()
+
+	if hits := upstreamHits.Load(); hits != 1 {
+		t.Fatalf("expected singleflight to coalesce %d concurrent requests into 1 upstream fetch, got %d", callers, hits)
+	}
+}
+
+func BenchmarkWriteAndReadCacheUnderLimit(b *testing.B) {
+	dir := b.TempDir()
+	h := NewHandler(dir)
+	h.maxBytes = 100 << 20
+
+	// Pre-populate 400 cached thumbnails to demonstrate O(1) writeCache without O(N) ReadDir/Stat.
+	for i := 0; i < 400; i++ {
+		u := fmt.Sprintf("https://img.alicdn.com/seed-%d.png", i)
+		h.writeCache(u, samplePNG, "image/png")
+	}
+
+	b.Run("WriteCacheUnderMaxBytes", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			u := fmt.Sprintf("https://img.alicdn.com/bench-%d.png", i%256)
+			h.writeCache(u, samplePNG, "image/png")
+		}
+	})
+
+	b.Run("ReadCacheHitPNG", func(b *testing.B) {
+		target := "https://img.alicdn.com/seed-0.png"
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, ct, ok := h.readCache(target); !ok || ct != "image/png" {
+				b.Fatalf("cache miss or wrong ct=%q", ct)
+			}
+		}
+	})
 }

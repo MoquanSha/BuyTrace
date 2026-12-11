@@ -114,6 +114,7 @@ func (a *App) buildMobileHandler(token string) http.Handler {
 			SortBy:         q.Get("sortBy"),
 			Limit:          limit,
 			Offset:         offset,
+			SkipStats:      q.Get("skipStats") == "true" || q.Get("skipStats") == "1",
 		}
 		res, err := a.SearchOrders(filter)
 		if err != nil {

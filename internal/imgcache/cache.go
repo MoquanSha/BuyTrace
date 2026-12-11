@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,6 +45,14 @@ var allowedHostSuffixes = []string{
 	"pinduoduo.com",
 }
 
+type inflightCall struct {
+	done       chan struct{}
+	data       []byte
+	ct         string
+	statusCode int
+	err        error
+}
+
 // Handler is an http.Handler that proxies and disk-caches product thumbnails
 // from an explicit allowlist of Chinese e-commerce image CDNs.
 type Handler struct {
@@ -52,6 +61,13 @@ type Handler struct {
 	client   *http.Client
 	sem      chan struct{}
 	lruMu    sync.Mutex
+
+	totalBytes atomic.Int64
+	sizeOnce   sync.Once
+	lastAccess sync.Map // key -> int64 (UnixNano)
+
+	inflightMu sync.Mutex
+	inflight   map[string]*inflightCall
 }
 
 // NewHandler creates a new image cache HTTP handler storing cached files in cacheDir.
@@ -60,13 +76,24 @@ func NewHandler(cacheDir string) *Handler {
 		_ = os.MkdirAll(cacheDir, 0o755)
 	}
 
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		cloned.MaxIdleConns = 64
+		cloned.MaxIdleConnsPerHost = 16
+		cloned.IdleConnTimeout = 90 * time.Second
+		transport = cloned
+	}
+
 	h := &Handler{
 		cacheDir: cacheDir,
 		maxBytes: maxCacheBytes,
 		sem:      make(chan struct{}, maxConcurrency),
+		inflight: make(map[string]*inflightCall),
 	}
 	h.client = &http.Client{
-		Timeout: fetchTimeout,
+		Timeout:   fetchTimeout,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -134,36 +161,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Bound upstream fetch concurrency.
-	select {
-	case h.sem <- struct{}{}:
-		defer func() { <-h.sem }()
-	case <-r.Context().Done():
-		http.Error(w, "request canceled", http.StatusGatewayTimeout)
-		return
-	}
-
-	// Re-check disk cache in case another goroutine finished fetching it.
-	if data, ct, ok := h.readCache(rawURL); ok {
-		writeImageResponse(w, r, data, ct)
-		return
-	}
-
-	rewritten := rewriteThumbURL(rawURL)
-	fetchTarget, err := url.Parse(rewritten)
-	if err != nil || !IsAllowedURL(fetchTarget) {
-		fetchTarget = parsed
-	}
-
-	data, ct, statusCode, err := h.fetchUpstream(r.Context(), fetchTarget)
-	if err != nil &&
-		fetchTarget.String() != parsed.String() &&
-		statusCode != http.StatusForbidden &&
-		statusCode != http.StatusRequestEntityTooLarge &&
-		r.Context().Err() == nil {
-		// Automatically retry rawURL directly when a rewritten thumbnail URL fails (e.g. 404/403).
-		data, ct, statusCode, err = h.fetchUpstream(r.Context(), parsed)
-	}
+	data, ct, statusCode, err := h.fetchAndCacheSingleflight(r.Context(), rawURL, parsed)
 	if err != nil {
 		if statusCode == 0 {
 			statusCode = http.StatusBadGateway
@@ -172,8 +170,118 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.writeCache(rawURL, data, ct)
 	writeImageResponse(w, r, data, ct)
+}
+
+func (h *Handler) fetchAndCacheSingleflight(ctx context.Context, rawURL string, parsed *url.URL) ([]byte, string, int, error) {
+	h.inflightMu.Lock()
+	if call, ok := h.inflight[rawURL]; ok {
+		h.inflightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.data, call.ct, call.statusCode, call.err
+		case <-ctx.Done():
+			return nil, "", http.StatusGatewayTimeout, errors.New("request canceled")
+		}
+	}
+	call := &inflightCall{done: make(chan struct{})}
+	h.inflight[rawURL] = call
+	h.inflightMu.Unlock()
+
+	go func() {
+		defer func() {
+			h.inflightMu.Lock()
+			delete(h.inflight, rawURL)
+			h.inflightMu.Unlock()
+			close(call.done)
+		}()
+
+		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+		defer cancel()
+
+		select {
+		case h.sem <- struct{}{}:
+			defer func() { <-h.sem }()
+		case <-bgCtx.Done():
+			call.statusCode = http.StatusGatewayTimeout
+			call.err = errors.New("request canceled")
+			return
+		}
+
+		if data, ct, ok := h.readCache(rawURL); ok {
+			call.data = data
+			call.ct = ct
+			call.statusCode = http.StatusOK
+			return
+		}
+
+		rewritten := rewriteThumbURL(rawURL)
+		fetchTarget, err := url.Parse(rewritten)
+		if err != nil || !IsAllowedURL(fetchTarget) {
+			fetchTarget = parsed
+		}
+
+		data, ct, statusCode, err := h.fetchUpstream(bgCtx, fetchTarget)
+		if err != nil &&
+			fetchTarget.String() != parsed.String() &&
+			statusCode != http.StatusForbidden &&
+			statusCode != http.StatusRequestEntityTooLarge &&
+			bgCtx.Err() == nil {
+			// Automatically retry rawURL directly when a rewritten thumbnail URL fails (e.g. 404/403).
+			data, ct, statusCode, err = h.fetchUpstream(bgCtx, parsed)
+		}
+		if err != nil {
+			if statusCode == 0 {
+				statusCode = http.StatusBadGateway
+			}
+			call.statusCode = statusCode
+			call.err = err
+			return
+		}
+
+		h.writeCache(rawURL, data, ct)
+		call.data = data
+		call.ct = ct
+		call.statusCode = http.StatusOK
+	}()
+
+	select {
+	case <-call.done:
+		return call.data, call.ct, call.statusCode, call.err
+	case <-ctx.Done():
+		return nil, "", http.StatusGatewayTimeout, errors.New("request canceled")
+	}
+}
+
+func (h *Handler) ensureSizeInit() {
+	if h.cacheDir == "" {
+		return
+	}
+	h.sizeOnce.Do(func() {
+		var total int64
+		entries, err := os.ReadDir(h.cacheDir)
+		if err == nil {
+			for _, d := range entries {
+				if d.IsDir() {
+					continue
+				}
+				name := d.Name()
+				if strings.HasPrefix(name, ".imgcache-") {
+					continue
+				}
+				info, statErr := d.Info()
+				if statErr != nil {
+					continue
+				}
+				total += info.Size()
+				if strings.HasSuffix(name, ".img") {
+					key := strings.TrimSuffix(name, ".img")
+					h.lastAccess.LoadOrStore(key, info.ModTime().UnixNano())
+				}
+			}
+		}
+		h.totalBytes.Store(total)
+	})
 }
 
 // CacheSize returns the total size in bytes of cached files in cacheDir.
@@ -181,25 +289,23 @@ func (h *Handler) CacheSize() int64 {
 	if h.cacheDir == "" {
 		return 0
 	}
-	var total int64
-	_ = filepath.WalkDir(h.cacheDir, func(_ string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, statErr := d.Info()
-		if statErr != nil {
-			return nil
-		}
-		total += info.Size()
-		return nil
-	})
-	return total
+	h.ensureSizeInit()
+	sz := h.totalBytes.Load()
+	if sz < 0 {
+		return 0
+	}
+	return sz
+}
+
+func (h *Handler) cacheKeyAndPaths(rawURL string) (key, bodyPath, ctPath string) {
+	sum := sha256.Sum256([]byte(rawURL))
+	key = hex.EncodeToString(sum[:])
+	return key, filepath.Join(h.cacheDir, key+".img"), filepath.Join(h.cacheDir, key+".ct")
 }
 
 func (h *Handler) cachePaths(rawURL string) (bodyPath, ctPath string) {
-	sum := sha256.Sum256([]byte(rawURL))
-	key := hex.EncodeToString(sum[:])
-	return filepath.Join(h.cacheDir, key+".img"), filepath.Join(h.cacheDir, key+".ct")
+	_, bodyPath, ctPath = h.cacheKeyAndPaths(rawURL)
+	return bodyPath, ctPath
 }
 
 func rewriteThumbURL(rawURL string) string {
@@ -235,17 +341,19 @@ func (h *Handler) readCache(rawURL string) ([]byte, string, bool) {
 	if h.cacheDir == "" {
 		return nil, "", false
 	}
-	bodyPath, ctPath := h.cachePaths(rawURL)
+	key, bodyPath, ctPath := h.cacheKeyAndPaths(rawURL)
 	data, err := os.ReadFile(bodyPath)
 	if err != nil || len(data) == 0 {
 		return nil, "", false
 	}
-	now := time.Now()
-	_ = os.Chtimes(bodyPath, now, now)
-	ctBytes, err := os.ReadFile(ctPath)
-	ct := strings.TrimSpace(string(ctBytes))
-	if err != nil || ct == "" {
-		ct = detectImageContentType(data)
+	h.lastAccess.Store(key, time.Now().UnixNano())
+	ct := detectImageContentType(data)
+	if ct == "application/octet-stream" {
+		if ctBytes, ctErr := os.ReadFile(ctPath); ctErr == nil {
+			if savedCT := strings.TrimSpace(string(ctBytes)); savedCT != "" {
+				ct = savedCT
+			}
+		}
 	}
 	return data, ct, true
 }
@@ -257,19 +365,46 @@ func (h *Handler) writeCache(rawURL string, data []byte, contentType string) {
 	if err := os.MkdirAll(h.cacheDir, 0o755); err != nil {
 		return
 	}
+	h.ensureSizeInit()
+
 	h.lruMu.Lock()
 	defer h.lruMu.Unlock()
 
-	bodyPath, ctPath := h.cachePaths(rawURL)
-	_ = atomicWriteFile(ctPath, []byte(contentType))
-	_ = atomicWriteFile(bodyPath, data)
-	h.evictLRULocked()
+	key, bodyPath, ctPath := h.cacheKeyAndPaths(rawURL)
+	var prevSize int64
+	if info, err := os.Stat(bodyPath); err == nil {
+		prevSize += info.Size()
+	}
+	if info, err := os.Stat(ctPath); err == nil {
+		prevSize += info.Size()
+	}
+
+	if err := atomicWriteFile(bodyPath, data); err != nil {
+		return
+	}
+
+	var newCtSize int64
+	if detectImageContentType(data) == contentType {
+		_ = os.Remove(ctPath)
+	} else {
+		if err := atomicWriteFile(ctPath, []byte(contentType)); err == nil {
+			newCtSize = int64(len(contentType))
+		} else {
+			_ = os.Remove(ctPath)
+		}
+	}
+
+	h.lastAccess.Store(key, time.Now().UnixNano())
+	newTotal := h.totalBytes.Add(int64(len(data)) + newCtSize - prevSize)
+	if h.maxBytes > 0 && newTotal > h.maxBytes {
+		h.evictLRULocked()
+	}
 }
 
 type cacheEntry struct {
-	key     string
-	modTime time.Time
-	size    int64
+	key        string
+	accessNano int64
+	size       int64
 }
 
 func (h *Handler) evictLRULocked() {
@@ -308,16 +443,30 @@ func (h *Handler) evictLRULocked() {
 		total += sz
 		ce, ok := byKey[key]
 		if !ok {
-			ce = &cacheEntry{key: key, modTime: info.ModTime()}
+			ce = &cacheEntry{key: key, accessNano: info.ModTime().UnixNano()}
 			byKey[key] = ce
 		} else if isImg {
-			ce.modTime = info.ModTime()
+			ce.accessNano = info.ModTime().UnixNano()
 		}
 		ce.size += sz
 	}
 
+	for key, ce := range byKey {
+		if v, ok := h.lastAccess.Load(key); ok {
+			if ts, ok := v.(int64); ok && ts > 0 {
+				ce.accessNano = ts
+			}
+		}
+	}
+
 	if total <= limit {
+		h.totalBytes.Store(total)
 		return
+	}
+
+	target := limit
+	if limit >= 10<<20 {
+		target = limit * 85 / 100
 	}
 
 	entries := make([]*cacheEntry, 0, len(byKey))
@@ -325,17 +474,22 @@ func (h *Handler) evictLRULocked() {
 		entries = append(entries, ce)
 	}
 	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].modTime.Before(entries[j].modTime)
+		return entries[i].accessNano < entries[j].accessNano
 	})
 
 	for _, ce := range entries {
-		if total <= limit {
+		if total <= target {
 			break
 		}
 		_ = os.Remove(filepath.Join(h.cacheDir, ce.key+".img"))
 		_ = os.Remove(filepath.Join(h.cacheDir, ce.key+".ct"))
+		h.lastAccess.Delete(ce.key)
 		total -= ce.size
 	}
+	if total < 0 {
+		total = 0
+	}
+	h.totalBytes.Store(total)
 }
 
 func (h *Handler) fetchUpstream(parentCtx context.Context, target *url.URL) ([]byte, string, int, error) {

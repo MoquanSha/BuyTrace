@@ -737,7 +737,24 @@ func (m *SyncManager) syncPDD(
 			return parsed, true
 		}
 
-		initialPayloads, initialItems, initialValid := waitForParsedPayloads(ctx, collector, 7*time.Second, parsePDD)
+		hasSSRStore := waitPDDTabReady(ctx, page, collector, 2500*time.Millisecond)
+		var (
+			initialPayloads [][]byte
+			initialItems    []model.OrderItem
+			initialValid    bool
+		)
+		for _, raw := range collector.drainBuffered() {
+			initialPayloads = append(initialPayloads, raw)
+			if parsed, ok := parsePDD(raw); ok {
+				initialValid = true
+				if len(parsed) > 0 {
+					initialItems = append(initialItems, parsed...)
+				}
+			}
+		}
+		if !hasSSRStore && len(initialPayloads) == 0 {
+			initialPayloads, initialItems, initialValid = waitForParsedPayloads(ctx, collector, 4*time.Second, parsePDD)
+		}
 
 		if err := m.waitForManualAuth(ctx, page, model.PlatformPDD, opts.Headless, isPDDBlocked); err != nil {
 			return totalInserted, totalUpdated, err
@@ -781,14 +798,18 @@ func (m *SyncManager) syncPDD(
 			}
 
 			var (
-				batchItems        []model.OrderItem
-				apiConfirmedEmpty bool
+				batchItems         []model.OrderItem
+				apiConfirmedEmpty  bool
+				ssrSinglePageFinal bool
 			)
 			if batchNum == 1 {
 				// PDD renders Page 1 (newest 10 orders) exclusively in SSR window.rawData and
 				// prefetches Page 2 (#11-#20) via order_list_v4. ALWAYS extract SSR and prepend
 				// ahead of initial API items before deduping.
-				ssrItems := extractPDDSSR(ctx, page, addrBook)
+				ssrItems, ssrExplicitArray := extractPDDSSRWithMeta(ctx, page, addrBook)
+				if ssrExplicitArray || len(ssrItems) > 0 {
+					anyAPIValid = true
+				}
 				var apiItems []model.OrderItem
 				if len(initialItems) > 0 || len(initialPayloads) > 0 || initialValid {
 					apiItems = initialItems
@@ -799,6 +820,17 @@ func (m *SyncManager) syncPDD(
 					initialPayloads = nil
 					initialItems = nil
 					initialValid = false
+				} else if hasSSRStore {
+					for _, raw := range collector.drainBuffered() {
+						if parsed, ok := parsePDD(raw); ok {
+							anyAPIValid = true
+							if len(parsed) > 0 {
+								apiItems = append(apiItems, parsed...)
+							} else {
+								apiConfirmedEmpty = true
+							}
+						}
+					}
 				} else {
 					var valid bool
 					_, apiItems, valid = waitForParsedPayloads(ctx, collector, 2500*time.Millisecond, parsePDD)
@@ -812,9 +844,13 @@ func (m *SyncManager) syncPDD(
 					batchItems = make([]model.OrderItem, 0, len(ssrItems)+len(apiItems))
 					batchItems = append(batchItems, ssrItems...)
 					batchItems = append(batchItems, apiItems...)
-				} else {
-					// Run DOM fallback ONLY when both SSR and API yield 0 items.
+				} else if !(hasSSRStore && ssrExplicitArray) {
+					// Run DOM fallback ONLY when both SSR and API yield 0 items and SSR did not explicitly confirm an empty orders array.
 					batchItems = extractPDDDOMFallback(ctx, page)
+				}
+
+				if hasSSRStore && len(ssrItems) < 10 && len(apiItems) == 0 && len(batchItems) < 10 {
+					ssrSinglePageFinal = true
 				}
 			} else if len(pendingItems) > 0 || pendingValid {
 				batchItems = pendingItems
@@ -855,7 +891,7 @@ func (m *SyncManager) syncPDD(
 			}
 
 			if len(freshItems) == 0 {
-				if apiConfirmedEmpty {
+				if apiConfirmedEmpty || ssrSinglePageFinal {
 					break
 				}
 				emptyScrolls++
@@ -894,7 +930,7 @@ func (m *SyncManager) syncPDD(
 					Updated:  totalUpdated,
 				})
 
-				if allKnown || apiConfirmedEmpty {
+				if allKnown || apiConfirmedEmpty || (ssrSinglePageFinal && len(collector.ch) == 0) {
 					break
 				}
 			}
@@ -1349,7 +1385,90 @@ func fetchPDDAddressBook(ctx context.Context, page *rod.Page) map[string]pddAddr
 	return book
 }
 
-func extractPDDSSR(ctx context.Context, page *rod.Page, addrBook map[string]pddAddress) []model.OrderItem {
+func waitPDDTabReady(ctx context.Context, page *rod.Page, collector *networkCollector, maxWait time.Duration) (hasSSRStore bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(maxWait)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	evalState := func() (ssrReady bool, completeWithRaw bool) {
+		res, err := page.Context(ctx).Timeout(800 * time.Millisecond).Eval(`() => {
+			if (document.readyState === 'loading') return 0;
+			if (Boolean(window.rawData && (window.rawData.ordersStore || window.rawData.store || window.rawData.data))) {
+				return 2;
+			}
+			if (document.readyState === 'complete' && window.rawData !== undefined) {
+				return 1;
+			}
+			return 0;
+		}`)
+		if err != nil || res == nil {
+			return false, false
+		}
+		v := res.Value.Int()
+		return v == 2, v == 1
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		ssrReady, completeWithRaw := evalState()
+		if ssrReady {
+			return true
+		}
+		if collector != nil && len(collector.ch) > 0 {
+			return false
+		}
+		if completeWithRaw {
+			ssrReadyAgain, _ := evalState()
+			return ssrReadyAgain
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+func hasExplicitPDDOrderArray(raw []byte) bool {
+	var root map[string]any
+	if err := json.Unmarshal(trimJSONP(raw), &root); err != nil {
+		return false
+	}
+	hasArrKey := func(m map[string]any) bool {
+		for _, k := range []string{"orders", "order_list", "orderList"} {
+			if v, ok := m[k]; ok {
+				if _, isArr := v.([]any); isArr {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if hasArrKey(root) {
+		return true
+	}
+	for _, containerKey := range []string{"data", "result", "ordersStore", "store"} {
+		if sub, ok := root[containerKey].(map[string]any); ok {
+			if hasArrKey(sub) {
+				return true
+			}
+			if nested, ok := sub["ordersStore"].(map[string]any); ok && hasArrKey(nested) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractPDDSSRWithMeta(ctx context.Context, page *rod.Page, addrBook map[string]pddAddress) ([]model.OrderItem, bool) {
 	res, err := page.Context(ctx).Timeout(5 * time.Second).Eval(`() => {
 		if (window.rawData) {
 			try { return JSON.stringify(window.rawData); } catch (_) {}
@@ -1357,11 +1476,19 @@ func extractPDDSSR(ctx context.Context, page *rod.Page, addrBook map[string]pddA
 		return "";
 	}`)
 	if err == nil && res != nil && res.Value.Str() != "" {
-		if parsed, parseErr := ParsePDDJSONWithAddresses([]byte(res.Value.Str()), addrBook); parseErr == nil && len(parsed) > 0 {
-			return parsed
+		raw := []byte(res.Value.Str())
+		explicitArr := hasExplicitPDDOrderArray(raw)
+		if parsed, parseErr := ParsePDDJSONWithAddresses(raw, addrBook); parseErr == nil {
+			return parsed, explicitArr
 		}
+		return nil, explicitArr
 	}
-	return nil
+	return nil, false
+}
+
+func extractPDDSSR(ctx context.Context, page *rod.Page, addrBook map[string]pddAddress) []model.OrderItem {
+	items, _ := extractPDDSSRWithMeta(ctx, page, addrBook)
+	return items
 }
 
 func extractPDDFallback(ctx context.Context, page *rod.Page, addrBook map[string]pddAddress) []model.OrderItem {
@@ -1434,7 +1561,7 @@ func extractPDDDOMFallback(ctx context.Context, page *rod.Page) []model.OrderIte
 
 func smoothScrollPDD(ctx context.Context, page *rod.Page) error {
 	_, err := page.Context(ctx).Timeout(5 * time.Second).Eval(`() => {
-		window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+		window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
 	}`)
 	return err
 }

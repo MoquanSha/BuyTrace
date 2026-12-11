@@ -1780,6 +1780,8 @@ button {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-xs);
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 168px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.17s ease, transform 0.17s ease;
 }
 

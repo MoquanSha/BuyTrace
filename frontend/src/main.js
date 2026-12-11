@@ -1794,21 +1794,15 @@ function renderMobileModal() {
 // ---------- Data Loading ----------
 async function refreshDashboard() {
   try {
-    const [stats, accounts, addrs] = await Promise.all([
+    const [stats, accounts] = await Promise.all([
       api.getDashboardStats(),
-      api.getAccountStatuses(),
-      api.getAddressGroups().catch(() => [])
+      api.getAccountStatuses()
     ]);
     if (stats) {
       state.stats = stats;
-      if (Array.isArray(stats.addresses) && stats.addresses.length > 0) {
+      if (Array.isArray(stats.addresses)) {
         state.addresses = stats.addresses;
       }
-    }
-    if (Array.isArray(addrs) && addrs.length > 0) {
-      state.addresses = addrs;
-    } else if (Array.isArray(stats?.addresses)) {
-      state.addresses = stats.addresses;
     }
     if (Array.isArray(accounts)) state.accounts = accounts;
     state.mobileError = null;
@@ -1848,7 +1842,8 @@ async function fetchOrders({ append = false } = {}) {
     endDate: state.endDate,
     sortBy: state.sortBy,
     limit: PAGE_SIZE,
-    offset: append ? state.items.length : 0
+    offset: append ? state.items.length : 0,
+    skipStats: Boolean(append)
   };
 
   let appendedItems = null;
@@ -1891,13 +1886,14 @@ async function fetchOrders({ append = false } = {}) {
     if (seq === searchSeq) {
       state.loading = false;
       state.loadingMore = false;
-      renderStatusTabs();
-      renderFacetPills();
-      renderStatsSlot();
-      renderSearchMeta();
       if (append && appendedItems !== null) {
+        renderSearchMeta();
         appendOrderCards(appendedItems);
       } else {
+        renderStatusTabs();
+        renderFacetPills();
+        renderStatsSlot();
+        renderSearchMeta();
         renderOrdersSlot();
       }
     }
@@ -3004,10 +3000,13 @@ async function init() {
   renderOrdersSlot();
   bindEvents();
 
+  setTimeout(() => {
+    void loadSystemInfo();
+  }, 1200);
+
   await Promise.all([
     refreshDashboard(),
-    fetchOrders({ append: false }),
-    loadSystemInfo()
+    fetchOrders({ append: false })
   ]);
 }
 

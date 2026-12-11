@@ -39,11 +39,13 @@ var defaultPlatforms = []string{
 
 // Store manages the local SQLite database for BuyTrace orders and sync state.
 type Store struct {
-	db              *sql.DB
-	mu              sync.RWMutex
-	cacheMu         sync.RWMutex
-	statsCache      *model.DashboardStats
-	statsCacheValid bool
+	db                 *sql.DB
+	mu                 sync.RWMutex
+	cacheMu            sync.RWMutex
+	statsCache         *model.DashboardStats
+	statsCacheValid    bool
+	addrLabelsCache    map[string]string
+	filteredStatsCache map[model.SearchFilter]model.DashboardStats
 }
 
 // Open opens (or creates) the SQLite database at dbPath, applies performance
@@ -184,12 +186,6 @@ func (s *Store) initSchema() error {
 			INSERT INTO orders_fts(orders_fts, rowid, title, sku, shop_name, order_id)
 			VALUES ('delete', old.id, old.title, old.sku, old.shop_name, old.order_id);
 		END;`,
-		`CREATE TRIGGER IF NOT EXISTS orders_au AFTER UPDATE ON orders BEGIN
-			INSERT INTO orders_fts(orders_fts, rowid, title, sku, shop_name, order_id)
-			VALUES ('delete', old.id, old.title, old.sku, old.shop_name, old.order_id);
-			INSERT INTO orders_fts(rowid, title, sku, shop_name, order_id)
-			VALUES (new.id, new.title, new.sku, new.shop_name, new.order_id);
-		END;`,
 	}
 
 	for _, stmt := range stmts {
@@ -198,16 +194,41 @@ func (s *Store) initSchema() error {
 		}
 	}
 
+	var existingTriggerSQL string
+	_ = s.db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' AND name = 'orders_au'`).Scan(&existingTriggerSQL)
+	if existingTriggerSQL != "" && !strings.Contains(strings.ToUpper(existingTriggerSQL), "AFTER UPDATE OF TITLE") {
+		if _, err := s.db.Exec(`DROP TRIGGER IF EXISTS orders_au;`); err != nil {
+			return fmt.Errorf("drop legacy orders_au trigger: %w", err)
+		}
+	}
+	if _, err := s.db.Exec(`
+		CREATE TRIGGER IF NOT EXISTS orders_au AFTER UPDATE OF title, sku, shop_name, order_id ON orders
+		WHEN old.title != new.title OR old.sku != new.sku OR old.shop_name != new.shop_name OR old.order_id != new.order_id
+		BEGIN
+			INSERT INTO orders_fts(orders_fts, rowid, title, sku, shop_name, order_id)
+			VALUES ('delete', old.id, old.title, old.sku, old.shop_name, old.order_id);
+			INSERT INTO orders_fts(rowid, title, sku, shop_name, order_id)
+			VALUES (new.id, new.title, new.sku, new.shop_name, new.order_id);
+		END;
+	`); err != nil {
+		return fmt.Errorf("create orders_au trigger: %w", err)
+	}
+
 	if err := s.migrateOrdersColumns(); err != nil {
 		return err
 	}
 
 	postMigrationIndexes := []string{
+		`DROP INDEX IF EXISTS idx_orders_deleted;`,
 		`CREATE INDEX IF NOT EXISTS idx_orders_time_id ON orders(order_time DESC, id DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_orders_status_time ON orders(status_category, order_time DESC, id DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_orders_addr_time ON orders(address_fp, order_time DESC, id DESC);`,
-		`CREATE INDEX IF NOT EXISTS idx_orders_deleted ON orders(deleted_at);`,
 		`CREATE INDEX IF NOT EXISTS idx_orders_origin ON orders(platform, origin_order_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_active_time_id ON orders(order_time DESC, id DESC) WHERE deleted_at = '';`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_active_status_time ON orders(status_category, order_time DESC, id DESC) WHERE deleted_at = '';`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_active_plat_time ON orders(platform, order_time DESC, id DESC) WHERE deleted_at = '';`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_active_addr_time ON orders(address_fp, order_time DESC, id DESC) WHERE deleted_at = '';`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_active_origin ON orders(platform, origin_order_id) WHERE deleted_at = '' AND origin_order_id != '';`,
 	}
 	for _, stmt := range postMigrationIndexes {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -224,6 +245,7 @@ func (s *Store) initSchema() error {
 	if err := s.backfillZeroOrderLinksLocked(); err != nil {
 		return err
 	}
+	_, _ = s.db.Exec("PRAGMA optimize;")
 	return nil
 }
 
@@ -1439,6 +1461,21 @@ func (s *Store) SearchOrders(filter model.SearchFilter) (model.SearchResult, err
 		}
 	}
 
+	if filter.SkipStats {
+		res.Stats = nil
+		res.QueryMs = round2(float64(time.Since(start).Microseconds()) / 1000.0)
+		return res, nil
+	}
+
+	normKey := model.SearchFilter{
+		Query:          strings.TrimSpace(filter.Query),
+		Platform:       strings.TrimSpace(filter.Platform),
+		StatusCategory: strings.TrimSpace(filter.StatusCategory),
+		AddressFP:      strings.TrimSpace(filter.AddressFP),
+		StartDate:      strings.TrimSpace(filter.StartDate),
+		EndDate:        strings.TrimSpace(filter.EndDate),
+	}
+
 	if isUnfilteredSearch(filter) {
 		if cached, ok := s.getCachedStats(); ok {
 			res.Stats = &cached
@@ -1446,15 +1483,22 @@ func (s *Store) SearchOrders(filter model.SearchFilter) (model.SearchResult, err
 			return res, nil
 		}
 	}
+	if cached, ok := s.getCachedFilteredStats(normKey); ok {
+		res.Stats = &cached
+		res.QueryMs = round2(float64(time.Since(start).Microseconds()) / 1000.0)
+		return res, nil
+	}
 
 	filteredStats, err := s.computeStatsLocked(filter)
 	if err != nil {
 		return res, err
 	}
+	s.setCachedFilteredStats(normKey, filteredStats)
 	if isUnfilteredSearch(filter) {
 		s.setCachedStats(filteredStats)
 	}
-	res.Stats = &filteredStats
+	clonedStats := cloneDashboardStats(filteredStats)
+	res.Stats = &clonedStats
 
 	res.QueryMs = round2(float64(time.Since(start).Microseconds()) / 1000.0)
 	return res, nil
@@ -1469,6 +1513,12 @@ func (s *Store) populateRelatedItemsLocked(items []model.OrderItem) error {
 	type orderKey struct {
 		platform string
 		orderID  string
+	}
+	type orderedGift struct {
+		title     string
+		orderTime string
+		itemIndex int
+		id        int64
 	}
 	keys := make([]orderKey, 0, len(items))
 	seen := make(map[orderKey]struct{}, len(items))
@@ -1491,7 +1541,7 @@ func (s *Store) populateRelatedItemsLocked(items []model.OrderItem) error {
 		return nil
 	}
 
-	giftMap := make(map[orderKey][]string)
+	giftEntries := make(map[orderKey][]orderedGift)
 	exchangeMap := make(map[orderKey][]string)
 
 	const chunkSize = 80
@@ -1502,38 +1552,81 @@ func (s *Store) populateRelatedItemsLocked(items []model.OrderItem) error {
 		}
 		chunk := keys[start:end]
 
-		// 1. In-order free gifts (price <= 0 within the same order) AND linked companion/exchange orders.
 		sameOrderConds := make([]string, 0, len(chunk))
+		sameArgs := make([]any, 0, len(chunk)*2)
 		originConds := make([]string, 0, len(chunk))
-		args := make([]any, 0, len(chunk)*4)
+		originArgs := make([]any, 0, len(chunk)*2)
 		for _, k := range chunk {
 			sameOrderConds = append(sameOrderConds, "(platform = ? AND order_id = ?)")
-			args = append(args, k.platform, k.orderID)
-		}
-		for _, k := range chunk {
+			sameArgs = append(sameArgs, k.platform, k.orderID)
 			originConds = append(originConds, "(platform = ? AND origin_order_id = ?)")
-			args = append(args, k.platform, k.orderID)
+			originArgs = append(originArgs, k.platform, k.orderID)
 		}
 
-		query := `
-			SELECT platform, order_id, origin_order_id, zero_order_kind, title, order_time
+		// 1. In-order free gifts (indexed by UNIQUE(platform, order_id, item_index)).
+		giftQuery := `
+			SELECT platform, order_id, title, order_time, item_index, id
 			FROM orders
 			WHERE deleted_at = ''
-			  AND (
-			      (price <= 0 AND EXISTS(SELECT 1 FROM orders o2 WHERE o2.platform = orders.platform AND o2.order_id = orders.order_id AND o2.deleted_at = '' AND o2.price > 0) AND (` + strings.Join(sameOrderConds, " OR ") + `))
-			      OR (zero_order_kind IN ('companion', 'exchange') AND (` + strings.Join(originConds, " OR ") + `))
-			  )
+			  AND price <= 0
+			  AND (` + strings.Join(sameOrderConds, " OR ") + `)
+			  AND EXISTS(SELECT 1 FROM orders o2 WHERE o2.platform = orders.platform AND o2.order_id = orders.order_id AND o2.deleted_at = '' AND o2.price > 0)
 			ORDER BY order_time ASC, item_index ASC, id ASC
 		`
-		rows, err := s.db.Query(query, args...)
+		giftRows, err := s.db.Query(giftQuery, sameArgs...)
 		if err != nil {
-			return fmt.Errorf("query related gift/exchange items: %w", err)
+			return fmt.Errorf("query related in-order gift items: %w", err)
 		}
-		for rows.Next() {
-			var plat, oid, originID, zKind, title, oTime string
-			if err := rows.Scan(&plat, &oid, &originID, &zKind, &title, &oTime); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan related gift/exchange item: %w", err)
+		for giftRows.Next() {
+			var (
+				plat, oid, title, oTime string
+				itemIdx                 int
+				rowID                   int64
+			)
+			if err := giftRows.Scan(&plat, &oid, &title, &oTime, &itemIdx, &rowID); err != nil {
+				_ = giftRows.Close()
+				return fmt.Errorf("scan related in-order gift item: %w", err)
+			}
+			title = strings.TrimSpace(title)
+			if title != "" {
+				k := orderKey{platform: plat, orderID: oid}
+				giftEntries[k] = append(giftEntries[k], orderedGift{
+					title:     title,
+					orderTime: oTime,
+					itemIndex: itemIdx,
+					id:        rowID,
+				})
+			}
+		}
+		if err := giftRows.Err(); err != nil {
+			_ = giftRows.Close()
+			return fmt.Errorf("iterate related in-order gift items: %w", err)
+		}
+		_ = giftRows.Close()
+
+		// 2. Linked companion/exchange orders (indexed by idx_orders_active_origin).
+		originQuery := `
+			SELECT platform, order_id, origin_order_id, zero_order_kind, title, order_time, item_index, id
+			FROM orders
+			WHERE deleted_at = ''
+			  AND origin_order_id != ''
+			  AND zero_order_kind IN ('companion', 'exchange')
+			  AND (` + strings.Join(originConds, " OR ") + `)
+			ORDER BY order_time ASC, item_index ASC, id ASC
+		`
+		originRows, err := s.db.Query(originQuery, originArgs...)
+		if err != nil {
+			return fmt.Errorf("query related companion/exchange items: %w", err)
+		}
+		for originRows.Next() {
+			var (
+				plat, oid, originID, zKind, title, oTime string
+				itemIdx                                  int
+				rowID                                    int64
+			)
+			if err := originRows.Scan(&plat, &oid, &originID, &zKind, &title, &oTime, &itemIdx, &rowID); err != nil {
+				_ = originRows.Close()
+				return fmt.Errorf("scan related companion/exchange item: %w", err)
 			}
 			title = strings.TrimSpace(title)
 			switch zKind {
@@ -1553,20 +1646,40 @@ func (s *Store) populateRelatedItemsLocked(items []model.OrderItem) error {
 			case "companion":
 				if originID != "" && title != "" {
 					k := orderKey{platform: plat, orderID: originID}
-					giftMap[k] = append(giftMap[k], title)
-				}
-			default:
-				if title != "" {
-					k := orderKey{platform: plat, orderID: oid}
-					giftMap[k] = append(giftMap[k], title)
+					giftEntries[k] = append(giftEntries[k], orderedGift{
+						title:     title,
+						orderTime: oTime,
+						itemIndex: itemIdx,
+						id:        rowID,
+					})
 				}
 			}
 		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("iterate related gift/exchange items: %w", err)
+		if err := originRows.Err(); err != nil {
+			_ = originRows.Close()
+			return fmt.Errorf("iterate related companion/exchange items: %w", err)
 		}
-		_ = rows.Close()
+		_ = originRows.Close()
+	}
+
+	giftMap := make(map[orderKey][]string, len(giftEntries))
+	for k, list := range giftEntries {
+		if len(list) > 1 {
+			sort.SliceStable(list, func(i, j int) bool {
+				if list[i].orderTime != list[j].orderTime {
+					return list[i].orderTime < list[j].orderTime
+				}
+				if list[i].itemIndex != list[j].itemIndex {
+					return list[i].itemIndex < list[j].itemIndex
+				}
+				return list[i].id < list[j].id
+			})
+		}
+		titles := make([]string, len(list))
+		for i, g := range list {
+			titles[i] = g.title
+		}
+		giftMap[k] = titles
 	}
 
 	for i := range items {
@@ -2694,6 +2807,17 @@ func (s *Store) GetAddressGroups() ([]model.AddressGroup, error) {
 // disambiguation for unaliased fingerprints sharing the same coarse region/recipient)
 // across all active orders so labels never swap across filter changes and match SearchOrders.
 func (s *Store) globalAddressLabelsLocked() (map[string]string, error) {
+	s.cacheMu.RLock()
+	if s.addrLabelsCache != nil {
+		cached := make(map[string]string, len(s.addrLabelsCache))
+		for k, v := range s.addrLabelsCache {
+			cached[k] = v
+		}
+		s.cacheMu.RUnlock()
+		return cached, nil
+	}
+	s.cacheMu.RUnlock()
+
 	rows, err := s.db.Query(`
 		SELECT o.address_fp,
 		       COALESCE(MAX(aa.alias), '') AS alias,
@@ -2753,6 +2877,15 @@ func (s *Store) globalAddressLabelsLocked() (map[string]string, error) {
 		}
 		result[item.fp] = lbl
 	}
+
+	cachedCopy := make(map[string]string, len(result))
+	for k, v := range result {
+		cachedCopy[k] = v
+	}
+	s.cacheMu.Lock()
+	s.addrLabelsCache = cachedCopy
+	s.cacheMu.Unlock()
+
 	return result, nil
 }
 
@@ -2881,10 +3014,35 @@ func (s *Store) setCachedStats(stats model.DashboardStats) {
 	s.cacheMu.Unlock()
 }
 
+func (s *Store) getCachedFilteredStats(key model.SearchFilter) (model.DashboardStats, bool) {
+	s.cacheMu.RLock()
+	defer s.cacheMu.RUnlock()
+	if s.filteredStatsCache == nil {
+		return model.DashboardStats{}, false
+	}
+	st, ok := s.filteredStatsCache[key]
+	if !ok {
+		return model.DashboardStats{}, false
+	}
+	return cloneDashboardStats(st), true
+}
+
+func (s *Store) setCachedFilteredStats(key model.SearchFilter, stats model.DashboardStats) {
+	cloned := cloneDashboardStats(stats)
+	s.cacheMu.Lock()
+	if s.filteredStatsCache == nil || len(s.filteredStatsCache) >= 16 {
+		s.filteredStatsCache = make(map[model.SearchFilter]model.DashboardStats, 16)
+	}
+	s.filteredStatsCache[key] = cloned
+	s.cacheMu.Unlock()
+}
+
 func (s *Store) invalidateStatsCache() {
 	s.cacheMu.Lock()
 	s.statsCacheValid = false
 	s.statsCache = nil
+	s.addrLabelsCache = nil
+	s.filteredStatsCache = nil
 	s.cacheMu.Unlock()
 }
 
